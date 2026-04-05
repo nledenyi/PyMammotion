@@ -113,20 +113,39 @@ class MowingDevice(DataClassORJSONMixin):
             self.location.RTK.longitude = math.radians(mqtt_rtk.longitude)
             self.location.RTK.latitude = math.radians(mqtt_rtk.latitude)
 
+        # Read sys_status from the INCOMING report, not the cached copy.
+        # self.report_data.update(...) runs at the end of this function, so
+        # self.report_data.dev.sys_status here still reflects the PREVIOUS
+        # report - a race that leaves work_zone stuck at 0 on the first
+        # report of a new mowing session (mower transitions MODE_CHARGING ->
+        # MODE_WORKING, but the stale sys_status check sees MODE_CHARGING and
+        # writes 0). Fixes work_area stuck at "Not working" while mowing.
+        new_sys_status = (
+            toapp_report_data.dev.sys_status
+            if toapp_report_data.dev is not None
+            else self.report_data.dev.sys_status
+        )
 
         coordinate_converter = CoordinateConverter(self.location.RTK.latitude, self.location.RTK.longitude)
         for index, location in enumerate(toapp_report_data.locations):
-            if index == 0 and location.real_pos_y != 0:
+            # Accept the frame as long as any positional field is non-zero.
+            # The previous `real_pos_y != 0` guard silently dropped frames
+            # where the mower happened to sit exactly on the y-axis origin.
+            if index == 0 and (location.real_pos_y != 0 or location.real_pos_x != 0):
                 self.location.position_type = location.pos_type
                 self.location.orientation = int(location.real_toward / 10000)
                 self.location.device = coordinate_converter.enu_to_lla(
                     parse_double(location.real_pos_y, 4.0), parse_double(location.real_pos_x, 4.0)
                 )
                 self.map.invalidate_maps(location.bol_hash)
-                if location.zone_hash:
-                    self.location.work_zone = (
-                        location.zone_hash if self.report_data.dev.sys_status == WorkMode.MODE_WORKING else 0
-                    )
+                # Mirror the current zone unconditionally. When zone_hash is 0
+                # (mower transiting between zones / returning to dock), the
+                # ternary clears work_zone; the previous `if location.zone_hash`
+                # guard kept it pinned to the last non-zero value, which
+                # caused Mammotion-HA#365 "Work area showing when not mowing".
+                self.location.work_zone = (
+                    location.zone_hash if new_sys_status == WorkMode.MODE_WORKING else 0
+                )
 
         if toapp_report_data.fw_info:
             self.update_device_firmwares(toapp_report_data.fw_info)
@@ -151,10 +170,14 @@ class MowingDevice(DataClassORJSONMixin):
         self.location.device = coordinate_converter.enu_to_lla(
             parse_double(self.mowing_state.pos_y, 4.0), parse_double(self.mowing_state.pos_x, 4.0)
         )
-        if self.mowing_state.zone_hash:
-            self.location.work_zone = (
-                self.mowing_state.zone_hash if self.report_data.dev.sys_status == WorkMode.MODE_WORKING else 0
-            )
+        # Rapid state carries the current zone directly and Mammotion stamps
+        # zero when the mower isn't inside any zone, so mirror the value
+        # verbatim. The previous code gated on `self.report_data.dev.sys_status`
+        # which is racy (a rapid-state message can arrive before the matching
+        # report-info message updates the cached sys_status) AND wrapped the
+        # assignment in `if self.mowing_state.zone_hash:` which prevented
+        # clearing when the mower left a zone.
+        self.location.work_zone = self.mowing_state.zone_hash
 
     def mow_info(self, toapp_mow_info: MowToAppInfoT) -> None:
         """Set mow info."""
